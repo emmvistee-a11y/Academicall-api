@@ -59,7 +59,7 @@ async function loadTarget(type: string, id: string): Promise<Loaded | null> {
     case "feed_post": {
       const p = await prisma.feedPost.findUnique({ where: { id } });
       if (!p) return null;
-      return { authorId: p.authorId, snapshot: { title: p.title, text: p.body, author: p.authorName, where: [p.department, p.level].filter(Boolean).join(" · "), at: p.createdAt }, contextUrl: "/dashboard/department", hidden: false };
+      return { authorId: p.authorId, snapshot: { title: p.title, text: p.body, author: p.authorName, where: [p.department, p.level].filter(Boolean).join(" · "), at: p.createdAt }, contextUrl: "/programme", hidden: false };
     }
     case "user": {
       const u = await prisma.user.findUnique({ where: { id }, select: { id: true, name: true, nickname: true, uniqueId: true, bio: true, photoUrl: true } });

@@ -1,6 +1,8 @@
 import { Request, Response } from "express";
 import { z } from "zod";
 import { prisma } from "../lib/prisma";
+import { institutionOf, programmeScopeKey } from "../lib/scope";
+import { publishToScope } from "../lib/realtime";
 
 const announcementSchema = z.object({
   title: z.string().min(1),
@@ -80,7 +82,7 @@ export async function createAnnouncement(req: Request, res: Response) {
     }
     const author = await prisma.user.findUnique({
       where: { id: req.user.id },
-      select: { name: true, nickname: true },
+      select: { name: true, nickname: true, institutionId: true },
     });
     // A Course Rep's announcement lives only in the programme page (a feed post). It is not saved as a platform
     // announcement, so it never reaches the notification / announcements page.
@@ -91,6 +93,7 @@ export async function createAnnouncement(req: Request, res: Response) {
         const post = await tx.feedPost.create({
           data: {
             kind: "course",
+            institutionId: institutionOf(author),
             title: body.title,
             body: body.body || null,
             courseCode: body.courseCode || null,
@@ -109,6 +112,7 @@ export async function createAnnouncement(req: Request, res: Response) {
       }
       return created;
     });
+    if (repOnly && announcement) publishToScope(programmeScopeKey(institutionOf(author), body.department || ""), { type: "programme.post", data: { item: announcement, action: "created" } });
     res.status(201).json({ announcement });
   } catch (err) {
     if (err instanceof z.ZodError) return res.status(400).json({ error: err.errors });

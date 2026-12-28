@@ -127,7 +127,7 @@ export async function getDocument(req: Request, res: Response) {
 }
 
 const createSchema = z.object({
-  title: z.string().min(1),
+  title: z.string().trim().min(1),
   description: z.string().optional().nullable(),
   fileUrl: z.string().url().optional().nullable(),
   thumbnailUrl: z.string().url().optional().nullable(),
@@ -139,6 +139,7 @@ const createSchema = z.object({
   faculty: z.string().optional().nullable(),
   department: z.string().optional().nullable(),
   program: z.string().trim().min(1).optional().nullable(),
+  programId: z.string().trim().min(1).optional().nullable(),
   level: z.string().optional().nullable(),
   status: z.enum(["pending", "approved", "rejected"]).optional(),
   institutionId: z.string().min(1).optional(),
@@ -241,6 +242,19 @@ export async function reactToDocument(req: Request, res: Response) {
   }
 }
 
+async function repCourseAllowed(courseId: string, program: string, level: string, institutionId: string) {
+  const course = await prisma.course.findUnique({
+    where: { id: courseId },
+    select: { department: true, level: true, published: true, archivedAt: true,
+      departmentLinks: { select: { department: { select: { faculty: { select: { institutionId: true } } } } } } },
+  });
+  return Boolean(course && course.published && !course.archivedAt
+    && normalizeScope(course.department) === normalizeScope(program) && levelsMatch(course.level, level)
+    && (course.departmentLinks.length
+      ? course.departmentLinks.some((link) => link.department.faculty.institutionId === institutionId)
+      : institutionId === DEFAULT_INSTITUTION_ID));
+}
+
 export async function createDocument(req: Request, res: Response) {
   if (!req.user) return res.status(401).json({ error: "Unauthenticated" });
   try {
@@ -248,13 +262,14 @@ export async function createDocument(req: Request, res: Response) {
     const staff = isStaff(req.user.role);
     const isCourseRep = req.user.role === "courseRep";
     const isStudent = req.user.role === "user";
+    if (isStudent && body.source && body.source !== "personal") return res.status(403).json({ error: "Students cannot publish programme materials" });
     const isPersonalUpload = isStudent || body.source === "personal";
     if ((isCourseRep || isPersonalUpload) && !body.fileUrl) {
       return res.status(400).json({ error: "A file URL is required to upload a material" });
     }
     const uploader = await prisma.user.findUnique({
       where: { id: req.user.id },
-      select: { plan: true, courseRepMeta: true, autoPublish: true, institutionId: true },
+      select: { plan: true, courseRepMeta: true, autoPublish: true, institutionId: true, faculty: true },
     });
     if (!uploader) return res.status(401).json({ error: "User not found" });
     if (isPersonalUpload) {
@@ -301,6 +316,8 @@ export async function createDocument(req: Request, res: Response) {
       assignedProgram = String(meta?.program || "").trim() || null;
       level = String(meta?.level || "").trim() || null;
       if (
+        (body.institutionId && body.institutionId !== institutionOf(uploader)) ||
+        (!body.program && body.department && normalizeScope(body.department) !== normalizeScope(assignedProgram)) ||
         !assignedProgram ||
         !level ||
         (body.program && normalizeScope(body.program) !== normalizeScope(assignedProgram)) ||
@@ -308,21 +325,15 @@ export async function createDocument(req: Request, res: Response) {
       ) {
         return res.status(403).json({ error: "Course Reps can only upload materials for their assigned program and level" });
       }
-      if (body.courseId) {
-        const course = await prisma.course.findUnique({
-          where: { id: body.courseId },
-          select: { department: true, level: true },
-        });
-        if (
-          !course ||
-          normalizeScope(course.department) !== normalizeScope(assignedProgram) ||
-          !levelsMatch(course.level, level)
-        ) {
-          return res.status(403).json({ error: "Course Reps can only attach materials to courses in their assigned program and level" });
-        }
+      if (body.programId) {
+        const selectedProgram = await prisma.program.findFirst({ where: { id: body.programId, active: true, name: assignedProgram, department: { active: true, faculty: { active: true, institutionId } } }, select: { id: true } });
+        if (!selectedProgram) return res.status(403).json({ error: "Programme ID does not match your assigned institution and programme" });
+      }
+      if (body.courseId && !(await repCourseAllowed(body.courseId, assignedProgram, level, institutionId))) {
+        return res.status(403).json({ error: "Course Reps can only attach materials to active courses in their assigned institution, program and level" });
       }
     }
-    const { program: requestedProgram, folderId: _folderId, ...documentBody } = body;
+    const { program: requestedProgram, programId: _programId, folderId: _folderId, ...documentBody } = body;
     const status = isPersonalUpload || isCourseRep
       ? "approved"
       : body.status || (staff || uploader.autoPublish ? "approved" : "pending");
@@ -333,7 +344,7 @@ export async function createDocument(req: Request, res: Response) {
         ...(isPersonalUpload
           ? { courseId: null, faculty: null, department: null, level: null, source: "personal", folderId: body.folderId || null }
           : isCourseRep
-            ? { department: assignedProgram, level, source: "courseRep" }
+            ? { department: assignedProgram, level, faculty: uploader.faculty, source: "courseRep" }
             : requestedProgram
               ? { department: requestedProgram }
               : {}),
@@ -370,17 +381,28 @@ export async function updateDocument(req: Request, res: Response) {
   if (existing.uploadedById !== req.user.id && !isStaff(req.user.role)) return res.status(403).json({ error: "Forbidden" });
   let data: Record<string, unknown>;
   if (!isStaff(req.user.role)) {
+    if (existing.source !== "personal") {
+      if (req.user.role !== "courseRep" || existing.source !== "courseRep") return res.status(403).json({ error: "Only assigned Course Reps can edit programme materials" });
+      const rep = await prisma.user.findUnique({ where: { id: req.user.id }, select: { courseRepMeta: true, institutionId: true } });
+      const meta = rep?.courseRepMeta as { program?: string; level?: string } | null;
+      if (!meta?.program || !meta?.level || normalizeScope(existing.department) !== normalizeScope(meta.program)
+        || !levelsMatch(existing.level, meta.level) || institutionOf(rep) !== (existing.institutionId || DEFAULT_INSTITUTION_ID)
+        || (existing.courseId && !(await repCourseAllowed(existing.courseId, meta.program, meta.level, institutionOf(rep))))) {
+        return res.status(403).json({ error: "This material is outside your current Course Rep assignment" });
+      }
+    }
     const parsed = z.object({
-      title: z.string().min(1).optional(),
+      title: z.string().trim().min(1).optional(),
       description: z.string().nullable().optional(),
       fileUrl: z.string().url().nullable().optional(),
       thumbnailUrl: z.string().url().nullable().optional(),
       fileName: z.string().nullable().optional(),
       fileSize: z.number().int().nonnegative().nullable().optional(),
       tags: z.array(z.string()).nullable().optional(),
-    }).safeParse(req.body);
+    }).strict().safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.errors });
-    data = parsed.data;
+    if (existing.source === "courseRep" && parsed.data.fileUrl === null) return res.status(400).json({ error: "A programme material must keep its file URL" });
+    data = { ...parsed.data, ...(existing.source === "courseRep" ? { status: "approved", approvedAt: new Date() } : {}) };
   } else if (isStaff(req.user.role)) {
     const parsed = createSchema.partial().safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.errors });
@@ -390,7 +412,8 @@ export async function updateDocument(req: Request, res: Response) {
     if (parsed.data.status !== undefined && !hasCap(req.user, "documents.review")) {
       return res.status(403).json({ error: "You need the documents.review permission to change material status" });
     }
-    data = parsed.data;
+    const { programId: _programId, ...documentData } = parsed.data;
+    data = documentData;
     if (parsed.data.institutionId) {
       const institution = await prisma.institution.findUnique({
         where: { id: parsed.data.institutionId },
