@@ -426,7 +426,9 @@ export async function approveDocument(req: Request, res: Response) {
   if (!(await canAccessInstitution(req.user.id, req.user.role, existing.institutionId))) {
     return res.status(404).json({ error: "Document not found" });
   }
-  const status = req.body?.status === "rejected" ? "rejected" : "approved";
+  const parsed = z.object({ status: z.enum(["approved", "rejected"]) }).strict().safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.errors });
+  const { status } = parsed.data;
   const document = await prisma.document.update({
     where: { id: existing.id },
     data: { status, approvedById: req.user.id, approvedAt: new Date() },

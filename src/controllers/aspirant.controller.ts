@@ -92,8 +92,19 @@ async function saveChoices(userId: string, body: z.infer<typeof aspirantSchema>)
   const second = body.secondChoice && body.secondChoice.institutionId ? body.secondChoice : null;
   if (second && second.institutionId === body.firstChoice.institutionId) throw new HttpError(400, "Your second choice must be a different institution");
   const ids = [body.firstChoice.institutionId, ...(second ? [second.institutionId] : [])];
-  const found = await prisma.institution.count({ where: { id: { in: ids } } });
+  const found = await prisma.institution.count({ where: { id: { in: ids }, active: true } });
   if (found !== ids.length) throw new HttpError(400, "Pick institutions from the list");
+  // Resolve every selected course against the institution's active catalogue before writes.
+  for (const choice of [body.firstChoice, ...(second ? [second] : [])]) {
+    if (!choice.programId && !choice.course) continue; // course is optional
+    if (!choice.programId) throw new HttpError(400, "Select a course from the supplied options");
+    const program = await prisma.program.findFirst({
+      where: { id: choice.programId, active: true, department: { active: true, faculty: { active: true, institutionId: choice.institutionId } } },
+      select: { name: true },
+    });
+    if (!program || (choice.course && choice.course !== program.name)) throw new HttpError(400, "Select a supplied course for that institution");
+    choice.course = program.name;
+  }
   await prisma.$transaction([
     prisma.aspiration.deleteMany({ where: { userId } }),
     prisma.aspiration.create({ data: { userId, rank: 1, institutionId: body.firstChoice.institutionId, course: body.firstChoice.course || null, programId: body.firstChoice.programId || null } }),
